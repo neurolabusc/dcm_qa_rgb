@@ -152,7 +152,21 @@ def main():
     ds = base("ybr_full", 4)
     ds.PhotometricInterpretation = "YBR_FULL"
     ds.PixelData = rgb_to_ybr_full(rgb).tobytes()
-    save(ds, "ybr_full")
+    ybr_src = save(ds, "ybr_full")
+
+    # Native YBR_FULL_422: each horizontal pair stored Y0 Y1 Cb Cr, chroma averaged.
+    ds = base("native_ybr422", 5)
+    ds.PhotometricInterpretation = "YBR_FULL_422"
+    ybr = rgb_to_ybr_full(rgb).astype(np.float64)
+    chroma = np.rint(ybr[..., 1:].reshape(ROWS, COLS // 2, 2, 2).mean(2))
+    ds.PixelData = np.dstack([ybr[:, 0::2, :1], ybr[:, 1::2, :1], chroma]).astype(np.uint8).tobytes()
+    save(ds, "native_ybr422")
+
+    # Decompressors often keep the YBR_FULL_422 label on full 4:4:4 output: the PixelData length decides.
+    ds = base("ybr422_as444", 17)
+    ds.PhotometricInterpretation = "YBR_FULL_422"
+    ds.PixelData = rgb_to_ybr_full(rgb).tobytes()
+    save(ds, "ybr422_as444")
 
     # No 16-bit RGB case (see README).
     ds = base("rgb_multiframe", 6)
@@ -179,10 +193,11 @@ def main():
         ("jpeg_baseline_ybr422", 9, ["dcmcjpeg", "+eb"]),  # lossy, YBR_FULL_422
         ("jpegls_lossless", 10, ["dcmcjpls", "+el"]),
         ("rle", 11, ["dcmcrle"]),
+        ("ybr_rle", 15, ["dcmcrle"]),  # from ybr_full: RLE keeps YBR_FULL
     ):
         os.makedirs(os.path.join(IN, name), exist_ok=True)
         dst = os.path.join(IN, name, name + ".dcm")
-        tool(*cmd, src, dst)
+        tool(*cmd, ybr_src if name == "ybr_rle" else src, dst)
         # Distinct series: patch the copied identity with pydicom.
         ds = dcmread(dst)
         ds.SeriesNumber, ds.SeriesDescription, ds.ProtocolName = series, name, name
@@ -191,6 +206,49 @@ def main():
             entropy_srcs=["dcm_qa_rgb", name, "sop"]
         )
         ds.save_as(dst, enforce_file_format=True)
+
+    # Pixel modules nested in private SQs must not replace the image's (Aliza GE US and PixelMed WSI samples):
+    # a GE-style preview before the pixels, PixelMed-style encapsulated pyramid levels, and a GE movie SQ after them.
+    ds = dcmread(os.path.join(IN, "jpeg_baseline_ybr422", "jpeg_baseline_ybr422.dcm"))  # baseline JPEG: unlike C3, it refuses extra fragments
+    ds.SeriesNumber, ds.SeriesDescription, ds.ProtocolName = 16, "private_sq", "private_sq"
+    ds.SeriesInstanceUID = generate_uid(entropy_srcs=["dcm_qa_rgb", "private_sq", "series"])
+    ds.SOPInstanceUID = ds.file_meta.MediaStorageSOPInstanceUID = generate_uid(entropy_srcs=["dcm_qa_rgb", "private_sq", "sop"])
+
+    def pixel_module(rows, cols, frames=1):
+        item = Dataset()
+        item.SamplesPerPixel, item.PhotometricInterpretation, item.PlanarConfiguration = 1, "MONOCHROME2", 0
+        item.NumberOfFrames, item.Rows, item.Columns = frames, rows, cols
+        item.BitsAllocated = item.BitsStored = 8
+        item.HighBit, item.PixelRepresentation = 7, 0
+        return item
+
+    preview = pixel_module(4, 4)
+    preview.PixelData = bytes(16)
+    # an undefined-length SQ in the item before the preview must not end the latch
+    ref = Dataset()
+    ref.ReferencedSOPClassUID, ref.ReferencedSOPInstanceUID = "1.2.3", "1.2.3.4"
+    lead = Dataset()
+    lead.ReferencedImageSequence = [ref]
+    lead["ReferencedImageSequence"].is_undefined_length = True
+    lead.ImageComments = ""  # an empty last element (8 bytes) once ended the item early
+    levels = []
+    for frames in (2, 1):
+        level = pixel_module(16, 16, frames)
+        level.PixelData = encapsulate([bytes(range(32))] * frames)
+        level["PixelData"].VR = "OB"
+        level["PixelData"].is_undefined_length = True
+        levels.append(level)
+    movie = Dataset()
+    movie.add_new(0x7FE10010, "LO", "GEMS_Ultrasound_MovieGroup_001")
+    movie.add_new(0x7FE11010, "OB", bytes(range(64)))
+    ds.add_new(0x60030010, "LO", "GEMS_Ultrasound_ImageGroup_001")
+    ds.add_new(0x60031010, "SQ", [lead, preview])
+    ds[0x60031010].is_undefined_length = True
+    ds.add_new(0x7FDF0010, "LO", "dcm_qa_rgb")
+    ds.add_new(0x7FDF1001, "SQ", levels)
+    ds.add_new(0x7FE10010, "LO", "GEMS_Ultrasound_MovieGroup_001")
+    ds.add_new(0x7FE11001, "SQ", [movie, movie])
+    save(ds, "private_sq")
 
     # JPEG 2000, from the pattern by OpenJPEG.
     j2k(rgb, "j2k_rct", 12, lossless=True, mct=True)

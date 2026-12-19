@@ -28,6 +28,8 @@ CASES = {
     "rgb_planar": (expected(), 0, 0),
     "rgb_implicit": (expected(), 0, 0),
     "ybr_full": (expected(), 1, 0.4),  # YBR_FULL rounded, then back to RGB
+    "native_ybr422": (expected(), 4, 1.0),  # chroma averaged over pixel pairs (measured 3, 0.90)
+    "ybr422_as444": (expected(), 1, 0.4),  # as ybr_full
     "rgb_multiframe": (np.stack([expected(f) for f in range(FRAMES)], -1), 0, 0),
     # dcm2niix does not apply PALETTE COLOR: the NIfTI holds the stored indices.
     "palette": (expected()[..., 0], 0, 0),
@@ -35,6 +37,8 @@ CASES = {
     "jpeg_baseline_ybr422": (expected(), 90, 6.0),  # lossy, 4:2:2 chroma on sharp edges (measured 81, 4.7)
     "jpegls_lossless": (expected(), 0, 0),
     "rle": (expected(), 0, 0),
+    "ybr_rle": (expected(), 1, 0.4),  # as ybr_full
+    "private_sq": (expected(), 90, 6.0),  # jpeg_baseline_ybr422 with nested private pixel modules; must equal its output
     "j2k_rct": (expected(), 0, 0),
     "j2k_rgb_nomct": (expected(), 0, 0),
     "j2k_ict": (expected(), 50, 6.0),  # lossy 9/7 at 8:1 (measured 36, 4.6)
@@ -61,11 +65,21 @@ def opj(case):
     return np.frombuffer(raw[-ds.Rows * ds.Columns * 3 :], np.uint8).reshape(ds.Rows, ds.Columns, 3)
 
 
+def pydicom_rgb(case):
+    """pydicom's decode, YBR converted to RGB."""
+    return pydicom.dcmread(os.path.join(HERE, "In", case, case + ".dcm")).pixel_array
+
+
+def jpeg_baseline(case):
+    """dcm2niix's own output for the same codestream without the private SQs."""
+    return rgb_of(glob.glob(os.path.join(OUT, "jpeg_baseline_ybr422_*.nii"))[0])
+
+
 # Lossy cases against an independent decoder. JPEG 2000 decoding is exact, so
 # dcm2niix must equal OpenJPEG. Baseline JPEG decoders may upsample 4:2:2 chroma
 # differently (dcm2niix and DCMTK differ on ~70% of pixels), so dcm2niix must
 # instead be as close to the truth as DCMTK is (mean error 4.7 vs 4.5).
-EXACT = {"j2k_ict": opj}
+EXACT = {"j2k_ict": opj, "native_ybr422": pydicom_rgb, "private_sq": jpeg_baseline}
 AS_GOOD = {"jpeg_baseline_ybr422": dcmdjpeg}
 
 
